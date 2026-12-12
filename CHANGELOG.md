@@ -86,6 +86,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   multi-value `_flag_value` handling is deliberately **not** ported: every AWS
   credential flag in the list takes exactly one scalar, so it would buy
   nothing — recorded in the module docstring with the reasoning.
+- **`320-publish-portal` pinned the target environment at a call site
+  ([#89](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/89)).**
+  The job carried `environment: dev` and `ENVIRONMENT: dev`, so a
+  customer-facing delivery action was hard-wired to the development account's
+  publishing role and S3 bucket, visible only to someone who read the file.
+  `CLAUDE.md` forbids the shape directly, and AWS
+  [#60](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/60)
+  will attach deployment reviewers to the very environment the pin was
+  freezing.
+  1. **The environment is now a `workflow_dispatch` choice input**, `dev` or
+     `prod`, defaulting to `dev` — the behaviour the workflow had before, so
+     nothing changes until someone chooses otherwise. Same input name and
+     option list as the Azure sibling's `320` and as this repository's `210`.
+  2. **The pin is kept, not dropped.** A GitHub environment is where a
+     reviewer gate attaches; removing it would remove the hook #60 exists to
+     install. `prod` maps to the `hub` environment exactly as `210` and `220`
+     do, because no `prod` environment exists in either appliance and a
+     dispatch naming a missing environment fails at job start.
+  3. **The input says what it actually selects.** It picks the GitHub
+     environment the run uses and the account the target-account assertion
+     checks — not the bucket and not the publishing role. `CNA_PUBLISH_BUCKET`
+     and `CNA_AWS_ROLE_ARN` are repository-level secrets with no
+     environment-scoped override, so a `prod` dispatch fails closed at
+     "Validate AWS target inputs" until #60 wires the per-environment values.
+     An earlier draft of this change described the input as owning the bucket
+     and the role; it does not, and the dialog no longer says it does.
+  4. **The concurrency key is deliberately unchanged.** Keying it on the
+     environment looked right and is wrong today: one repository-level bucket
+     serves both selections, so a dev and a prod publish of one engagement
+     write the same `s3://<bucket>/<engagement_id>/` prefix. Splitting the key
+     would have removed the mutual exclusion that stops two concurrent writers
+     of that prefix. Split it when the bucket is environment-scoped; a guard
+     now fails if the environment is added to the key before then.
+  5. **A guard pins all of it.** `scripts/ci/test_workflow_regressions.py`
+     fails if the input loses its choice type, option list, `required` flag or
+     `dev` default, if the job stops resolving `environment:` and
+     `ENVIRONMENT` from it, if a literal environment reappears anywhere in
+     `320`, if the concurrency key gains the environment, or if `210`, `220`
+     and `320` spell the prod-to-`hub` mapping differently.
+  6. **The sibling is notified, not implied.** The dispatch input is a shared
+     surface and the `dev` default is a new divergence from the Azure `320`,
+     which declares no default: Azure
+     [#98](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/98)
+     carries the numbered actions and is on the CNA Total Workboard.
 - **The dispatch dialog's rollback could not reach the rollback-target resolver
   ([#53](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/53)).**
   `scripts/ci/resolve_rollback_target.py` picks the newest approved, healthy,
@@ -188,6 +232,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `infra/terraform/modules/identity/main.tf` on both sides.
 
 ### Security
+- **The origin-verify header name could be made to collide with the core's log
+  allow-list
+  ([#131](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/131)).**
+  The core web tier now logs inbound request headers by an explicit allow-list
+  and reports every other header as a bare count (core #219). That default-deny
+  has exactly one hole and it is on this side: an ALB cannot strip a request
+  header, so the CloudFront-to-ALB origin-verify secret reaches the container on
+  every request, and an operator who named the header after an allow-listed
+  name — `x-request-id`, say — would have the live secret written to CloudWatch
+  in full. No core-side control can detect that.
+  1. **All four declarations of the header-name variable now refuse every name
+     on the core's allow-list**, compared with `lower()` so `X-Request-Id` is
+     refused as surely as `x-request-id`. The refusal is a new `validation`
+     block beside the existing ones: the CloudFront refusals and the
+     40-character ELBv2 `HttpHeaderName` bound are untouched.
+  2. **The constraint is in each variable's `description`**, not only in a
+     comment, so an operator reads it before applying rather than after a plan
+     fails.
+  3. **The default is unchanged** (`x-cna-origin-verify`), which the core also
+     names on its `NEVER_LOGGED_REQUEST_HEADERS` backstop.
+  4. **A guard pins the refusal.** `scripts/ci/test_secret_origin_header.py`
+     fails if any declaration drops a name, compares case-sensitively, puts the
+     refusal behind an operator switch, replaces the CloudFront refusals instead
+     of extending them, loses the length bound, states the constraint only in a
+     comment, or lets the four copies drift apart.
+  **Residual, stated plainly:** the allow-list here is a *snapshot* of the
+  core's `LOGGABLE_REQUEST_HEADERS`, read from the core's `main` on 2026-12-12.
+  Nothing compares it against the core, so a name added there and not mirrored
+  here leaves this guard green while the hole reopens for an operator who picks
+  that new name. `300-validate` holds no token for the core, and giving the
+  pull-request gate a cross-repository fetch would put the core's availability
+  on every pull request's critical path. The repository *does* hold a
+  core-scoped read token (`GH_APP_ID` / `GH_APP_PRIVATE_KEY`, as `230` and `320`
+  use), so a **scheduled** drift detector that reads the core's allow-list and
+  files a board issue on divergence is buildable and is the right permanent fix.
+  It is not in this change. Until it exists, the mirror is the `CLAUDE.md`
+  cross-repo notification rule — a human obligation, not a control.
 - **CloudFront now proves it is *our* CloudFront, and the ALB refuses everything else
   (AWS ARCH-13, [#82](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/82)).**
   AWS ARCH-01 restricted the ALB security group to the AWS-managed

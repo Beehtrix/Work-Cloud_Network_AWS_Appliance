@@ -1298,5 +1298,450 @@ resource "aws_secretsmanager_secret_version" "origin_verify" {
         )
 
 
+# -- 8. The header name cannot collide with the core's log allow-list ---------
+#
+# AWS appliance #131, core #219. The core web tier logs inbound request headers
+# by an explicit allow-list (`LOGGABLE_REQUEST_HEADERS` in
+# apps/cna-web/lib/log-redaction.ts) and reports every other header as a bare
+# count. Default-deny closes the whole problem except one case, and that case
+# lives here: the ALB cannot strip the origin-verify header, so it reaches the
+# container on every request, and an operator who names it after an
+# allow-listed header gets the live secret written to CloudWatch in full. No
+# core-side control can detect it; the only place it can be refused is this
+# repository's variable validation, at plan time.
+#
+# WHAT THIS SECTION PROVES
+#   * all four declarations of the header-name variable refuse every name on
+#     the allow-list, case-insensitively, through `lower(var....)`;
+#   * the refusal cannot be switched off by an input (no `||`, no second
+#     variable in the condition);
+#   * the pre-existing CloudFront refusals and the 3-40 ELBv2 length bound are
+#     still there, so this was an extension and not a replacement;
+#   * the default name is still safe and is still `x-cna-origin-verify`;
+#   * each variable's *description* names the constraint, so an operator reads
+#     it before applying rather than after.
+#
+# WHAT IT CANNOT PROVE, and this is the residual #131 leaves behind:
+#   The list below is a SNAPSHOT of the core's allow-list, read from the core's
+#   main branch on 2026-12-12. Nothing compares it against the core. If the
+#   core ADDS a name to `LOGGABLE_REQUEST_HEADERS` and nobody mirrors it here,
+#   this guard stays green while the hole reopens for an operator who then
+#   picks that new name. What closes that is the CLAUDE.md cross-repo
+#   notification rule, which is a human obligation, not a control.
+#
+#   Be exact about why, because "cannot" would be too strong. `300-validate`
+#   holds no token for the core, and giving the pull-request gate a
+#   cross-repository fetch would make every pull request depend on the core's
+#   availability -- a network failure mode on the critical path, for a
+#   condition that changes once a year. The repository DOES hold a
+#   core-scoped read token (`GH_APP_ID` / `GH_APP_PRIVATE_KEY`, as 230 and 320
+#   use), so a SCHEDULED drift detector that reads the core's allow-list and
+#   files a board issue on divergence is buildable and is the right permanent
+#   fix. It is not in this change, and until it exists the drift is a human
+#   obligation. The guard pins the snapshot and its provenance so a reader can
+#   see what it is compared against; it does not detect the drift.
+
+#: `LOGGABLE_REQUEST_HEADERS`, core apps/cna-web/lib/log-redaction.ts, read
+#: from the core's main branch on 2026-12-12. Lower-case, as the core compares
+#: them. A snapshot -- see the section comment for what that does not prove.
+CORE_LOGGABLE_REQUEST_HEADERS = frozenset(
+    {
+        "accept",
+        "accept-encoding",
+        "accept-language",
+        "content-length",
+        "content-type",
+        "host",
+        "user-agent",
+        "x-request-id",
+        "x-amzn-trace-id",
+        "x-azure-ref",
+    }
+)
+
+#: The refusals that were already there (CloudFront will not add these as an
+#: origin custom header; ELB will not condition on Host). Pinned so that the
+#: allow-list work cannot have replaced them.
+CLOUDFRONT_REFUSED_HEADERS = frozenset(
+    {
+        "host",
+        "cookie",
+        "range",
+        "pragma",
+        "via",
+        "trailer",
+        "upgrade",
+        "connection",
+        "expect",
+        "proxy-authorization",
+        "te",
+        "warning",
+        "x-real-ip",
+        "x-forwarded-for",
+        "accept-encoding",
+    }
+)
+
+#: The ELBv2 `HttpHeaderName` bound, as the existing validation spells it.
+HEADER_NAME_LENGTH_REGEX = "^[A-Za-z0-9][A-Za-z0-9-]{2,39}$"
+
+#: The name every root defaults to. Named here so a change to it is a change
+#: to this guard too.
+DEFAULT_HEADER_NAME = "x-cna-origin-verify"
+
+#: The declarations this section expects to find. Four copies today, so a
+#: constraint added to one and forgotten on another is a finding.
+EXPECTED_HEADER_NAME_DECLARATIONS = frozenset(
+    {
+        (SECURITY_MODULE / "variables.tf", MODULE_HEADER_INPUT),
+        (COMPUTE_MODULE / "variables.tf", MODULE_HEADER_INPUT),
+        (WORKLOAD_ROOTS[0] / "variables.tf", ROOT_HEADER_VARIABLE),
+        (WORKLOAD_ROOTS[1] / "variables.tf", ROOT_HEADER_VARIABLE),
+    }
+)
+
+#: Matches any variable whose name ends in the module input's name, so a
+#: fifth copy -- a new environment root, a third module -- is discovered
+#: rather than silently unguarded.
+HEADER_NAME_VARIABLE_PATTERN = re.compile(
+    r'variable\s+"([A-Za-z0-9_]*' + re.escape(MODULE_HEADER_INPUT) + r')"'
+)
+
+
+def discovered_header_name_declarations():
+    """Every (file, variable) declaration of a header-name variable in the
+    Terraform tree, found rather than listed."""
+    found = set()
+    for path in terraform_files():
+        text = strip_comments(path.read_text(encoding="utf-8"))
+        for name in HEADER_NAME_VARIABLE_PATTERN.findall(text):
+            found.add((path, name))
+    return found
+
+
+HEADER_NAME_DECLARATIONS = tuple(sorted(EXPECTED_HEADER_NAME_DECLARATIONS))
+
+VALIDATION_HEADER = r"validation\s*\{"
+
+
+def flatten(body):
+    """One line of code, comments and alignment gone. Matching a multi-line
+    HCL expression by hand is otherwise a question of how it was wrapped."""
+    return re.sub(r"\s+", " ", normalise(body)).strip()
+
+
+def validation_conditions(variable_body):
+    """The flattened `condition` expression of every validation block, in
+    order. The expression runs to `error_message`, which HCL requires."""
+    conditions = []
+    for _, validation_body in blocks(variable_body, VALIDATION_HEADER):
+        flat = flatten(validation_body)
+        head = flat.split("error_message")[0]
+        match = re.match(r"condition\s*=\s*(.+)$", head.strip())
+        conditions.append(match.group(1).strip() if match else "")
+    return conditions
+
+
+def names_denied_by(condition, variable_name):
+    """The lower-cased header names a `!contains([...], lower(var.X))` term in
+    this condition refuses. A comparison that is not lower-cased matches
+    nothing here, and so denies nothing -- which is the point: HTTP header
+    names are case-insensitive, and a case-sensitive refusal is not one."""
+    pattern = re.compile(
+        r"!\s*contains\(\s*\[(?P<items>[^\]]*)\]\s*,\s*lower\(\s*var\."
+        + re.escape(variable_name)
+        + r"\s*\)\s*\)"
+    )
+    denied = set()
+    for match in pattern.finditer(condition):
+        denied.update(re.findall(r'"([^"]*)"', match.group("items")))
+    return denied
+
+
+def declared_variable(text, variable_name):
+    """The body of `variable "<variable_name>"`, or None."""
+    for match, body in blocks(text, VARIABLE_HEADER):
+        if match.group("name") == variable_name:
+            return body
+    return None
+
+
+def audit_header_name_constraint(text, variable_name):
+    """Findings about one header-name variable declaration.
+
+    Every finding is a way the #131 constraint, or the refusals it was added
+    beside, could come back off.
+    """
+    findings = []
+    body = declared_variable(text, variable_name)
+    if body is None:
+        return ['variable "%s" is not declared' % variable_name]
+
+    conditions = validation_conditions(body)
+    denied = set()
+    for condition in conditions:
+        denied |= names_denied_by(condition, variable_name)
+
+    missing = sorted(CORE_LOGGABLE_REQUEST_HEADERS - denied)
+    if missing:
+        findings.append(
+            "%s does not refuse the core's loggable header name(s) %s "
+            "(case-insensitively, via lower(var.%s)); the origin-verify secret "
+            "would be logged in full if an operator chose one"
+            % (variable_name, ", ".join(missing), variable_name)
+        )
+
+    weakened = sorted(CLOUDFRONT_REFUSED_HEADERS - denied)
+    if weakened:
+        findings.append(
+            "%s no longer refuses the header name(s) CloudFront or ELB reject: %s"
+            % (variable_name, ", ".join(weakened))
+        )
+
+    # The refusal must not be reachable past an operator switch. Any condition
+    # that carries one of these refusals is held to it.
+    for condition in conditions:
+        if not names_denied_by(condition, variable_name):
+            continue
+        if "||" in condition:
+            findings.append(
+                "%s: a header-name refusal is behind a `||`, so it can be "
+                "satisfied without refusing anything" % variable_name
+            )
+        others = {
+            name
+            for name in re.findall(r"var\.([A-Za-z0-9_]+)", condition)
+            if name != variable_name
+        }
+        if others:
+            findings.append(
+                "%s: a header-name refusal reads another variable (%s), so an "
+                "input can switch it off" % (variable_name, ", ".join(sorted(others)))
+            )
+
+    if HEADER_NAME_LENGTH_REGEX not in flatten(body):
+        findings.append(
+            "%s no longer bounds the name to the ELBv2 HttpHeaderName maximum "
+            "(%s)" % (variable_name, HEADER_NAME_LENGTH_REGEX)
+        )
+
+    default = literal(attribute(body, "default"))
+    if default is not None:
+        if default.lower() in denied:
+            findings.append(
+                "%s defaults to %r, which its own validation refuses"
+                % (variable_name, default)
+            )
+        if default != DEFAULT_HEADER_NAME:
+            findings.append(
+                "%s defaults to %r, not the shared %r"
+                % (variable_name, default, DEFAULT_HEADER_NAME)
+            )
+
+    # The operator has to be able to read the constraint before applying, not
+    # discover it from a failed plan or a comment in the source.
+    description = literal(attribute(body, "description")) or ""
+    # Whole tokens, not substrings: `accept-encoding` in the text must not
+    # stand in for `accept`, and `ghost` must not stand in for `host`.
+    stated = set(re.split(r"[^a-z0-9-]+", description.lower()))
+    unstated = sorted(CORE_LOGGABLE_REQUEST_HEADERS - stated)
+    if unstated:
+        findings.append(
+            "%s's description does not name the refused header(s) %s; an "
+            "operator must see the constraint before applying, not only in a "
+            "comment" % (variable_name, ", ".join(unstated))
+        )
+    return findings
+
+
+class HeaderNameCannotCollideWithTheCoreLogAllowListTests(unittest.TestCase):
+    """AWS #131 over the real tree."""
+
+    def test_every_declaration_refuses_every_loggable_header_name(self):
+        for path, variable_name in HEADER_NAME_DECLARATIONS:
+            with self.subTest(declaration=str(path.relative_to(ROOT)).replace("\\", "/")):
+                findings = audit_header_name_constraint(
+                    path.read_text(encoding="utf-8"), variable_name
+                )
+                self.assertEqual(findings, [], "\n".join(findings))
+
+    def test_the_default_the_tree_resolves_to_is_not_loggable(self):
+        """The wiring test above proves one name; this proves it is a safe one."""
+        header, problems = tree_header_name()
+        self.assertEqual(problems, [], "\n".join(problems))
+        self.assertEqual(header, DEFAULT_HEADER_NAME)
+        self.assertNotIn(header.lower(), CORE_LOGGABLE_REQUEST_HEADERS)
+
+    def test_no_declaration_escapes_the_audit(self):
+        """A fifth copy -- a new environment root, a third module -- would
+        otherwise be unguarded, which is the drift this section exists for."""
+        discovered = discovered_header_name_declarations()
+        missing = discovered - EXPECTED_HEADER_NAME_DECLARATIONS
+        gone = EXPECTED_HEADER_NAME_DECLARATIONS - discovered
+        self.assertEqual(
+            (sorted(str(p) for p, _ in missing), sorted(str(p) for p, _ in gone)),
+            ([], []),
+            "the set of header-name declarations changed; audit the new one or "
+            "drop the old one from EXPECTED_HEADER_NAME_DECLARATIONS",
+        )
+
+    def test_the_four_declarations_refuse_the_same_names(self):
+        """A constraint added to one copy and forgotten on another is the
+        failure mode four copies of a variable actually have."""
+        refused = {}
+        for path, variable_name in HEADER_NAME_DECLARATIONS:
+            body = declared_variable(path.read_text(encoding="utf-8"), variable_name)
+            self.assertIsNotNone(body, path)
+            denied = set()
+            for condition in validation_conditions(body):
+                denied |= names_denied_by(condition, variable_name)
+            refused[str(path.relative_to(ROOT)).replace("\\", "/")] = frozenset(denied)
+        self.assertEqual(
+            len(set(refused.values())),
+            1,
+            "the declarations refuse different sets of names: "
+            + "; ".join("%s -> %s" % (k, sorted(v)) for k, v in sorted(refused.items())),
+        )
+
+
+# -- Negative self-tests: each one is a way the #131 constraint could come off -
+def header_variable_fixture(
+    variable_name="origin_verify_header_name",
+    loggable=CORE_LOGGABLE_REQUEST_HEADERS,
+    cloudfront=CLOUDFRONT_REFUSED_HEADERS,
+    comparison=None,
+    extra_condition="",
+    comment_out_loggable=False,
+    length_regex=HEADER_NAME_LENGTH_REGEX,
+    default=DEFAULT_HEADER_NAME,
+    describe_loggable=True,
+    description_names=None,
+):
+    """A synthetic declaration in the shape of the real ones."""
+    comparison = comparison or "lower(var.%s)" % variable_name
+
+    def quoted(names):
+        return ", ".join('"%s"' % name for name in sorted(names))
+
+    description = "Header CloudFront stamps on every origin request."
+    if describe_loggable:
+        named = CORE_LOGGABLE_REQUEST_HEADERS if description_names is None else description_names
+        description += " Must not be named after a header the core web tier is allowed to log (%s)." % ", ".join(
+            sorted(named)
+        )
+    lines = [
+        'variable "%s" {' % variable_name,
+        '  description = "%s"' % description,
+        "  type        = string",
+    ]
+    if default is not None:
+        lines.append('  default     = "%s"' % default)
+    if length_regex is not None:
+        lines += [
+            "  validation {",
+            '    condition     = can(regex("%s", var.%s))' % (length_regex, variable_name),
+            '    error_message = "bad length."',
+            "  }",
+        ]
+    if cloudfront:
+        lines += [
+            "  validation {",
+            "    condition     = !contains([%s], lower(var.%s))" % (quoted(cloudfront), variable_name),
+            '    error_message = "CloudFront refuses it."',
+            "  }",
+        ]
+    if loggable:
+        block = [
+            "  validation {",
+            "    condition     = %s!contains([%s], %s)"
+            % (extra_condition, quoted(loggable), comparison),
+            '    error_message = "the core would log it."',
+            "  }",
+        ]
+        if comment_out_loggable:
+            block = ["  # " + line.strip() for line in block]
+        lines += block
+    lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
+class GuardCatchesTheHeaderNameConstraintComingOffTests(unittest.TestCase):
+    def audit(self, **kwargs):
+        return audit_header_name_constraint(
+            header_variable_fixture(**kwargs), "origin_verify_header_name"
+        )
+
+    def test_a_correct_declaration_is_clean(self):
+        self.assertEqual(self.audit(), [])
+
+    def test_catches_the_whole_allow_list_validation_removed(self):
+        findings = self.audit(loggable=frozenset())
+        self.assertTrue(any("x-request-id" in f for f in findings), findings)
+
+    def test_catches_one_name_quietly_dropped(self):
+        findings = self.audit(loggable=CORE_LOGGABLE_REQUEST_HEADERS - {"x-request-id"})
+        self.assertTrue(any("x-request-id" in f for f in findings), findings)
+
+    def test_catches_a_case_sensitive_comparison(self):
+        """`X-Request-Id` must be refused as surely as `x-request-id`."""
+        findings = self.audit(comparison="var.origin_verify_header_name")
+        self.assertTrue(any("case-insensitively" in f for f in findings), findings)
+
+    def test_catches_the_refusal_put_behind_an_operator_switch(self):
+        findings = self.audit(extra_condition="var.allow_unsafe_header_name || ")
+        self.assertTrue(any("`||`" in f for f in findings), findings)
+        self.assertTrue(any("allow_unsafe_header_name" in f for f in findings), findings)
+
+    def test_catches_the_cloudfront_refusals_replaced_instead_of_extended(self):
+        findings = self.audit(cloudfront=frozenset())
+        self.assertTrue(any("CloudFront or ELB reject" in f for f in findings), findings)
+
+    def test_catches_the_length_bound_removed(self):
+        findings = self.audit(length_regex=None)
+        self.assertTrue(any("HttpHeaderName maximum" in f for f in findings), findings)
+
+    def test_catches_a_default_the_validation_would_refuse(self):
+        findings = self.audit(default="x-request-id")
+        self.assertTrue(any("its own validation refuses" in f for f in findings), findings)
+
+    def test_catches_the_default_renamed(self):
+        findings = self.audit(default="x-cna-edge-secret")
+        self.assertTrue(any("not the shared" in f for f in findings), findings)
+
+    def test_catches_a_constraint_stated_only_in_a_comment(self):
+        findings = self.audit(describe_loggable=False)
+        self.assertTrue(any("description does not name" in f for f in findings), findings)
+
+    def test_catches_a_short_name_covered_only_by_a_longer_one(self):
+        """`accept-encoding` in the description must not stand in for `accept`:
+        the check is on whole tokens, not substrings."""
+        findings = self.audit(
+            description_names=CORE_LOGGABLE_REQUEST_HEADERS - {"accept"}
+        )
+        self.assertTrue(
+            any("refused header(s) accept;" in f for f in findings), findings
+        )
+
+    def test_catches_a_name_misspelt_into_a_longer_word(self):
+        """`ghost` must not satisfy `host`."""
+        findings = self.audit(
+            description_names=(CORE_LOGGABLE_REQUEST_HEADERS - {"host"}) | {"ghost"}
+        )
+        self.assertTrue(
+            any("description does not name" in f for f in findings), findings
+        )
+
+    def test_a_commented_out_validation_does_not_count(self):
+        findings = self.audit(comment_out_loggable=True)
+        self.assertTrue(any("x-request-id" in f for f in findings), findings)
+
+    def test_a_missing_declaration_is_a_finding(self):
+        self.assertEqual(
+            audit_header_name_constraint("", "origin_verify_header_name"),
+            ['variable "origin_verify_header_name" is not declared'],
+        )
+
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
