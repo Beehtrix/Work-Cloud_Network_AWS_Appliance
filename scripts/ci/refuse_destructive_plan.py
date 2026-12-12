@@ -10,9 +10,27 @@ destroy the database. If a plan does, the apply is refused and a human decides
 — by fixing state (`terraform state rm` / `import`) or, knowingly, by removing
 the type from the protected list for that one run.
 
+330-teardown runs it too, on each saved DESTROY plan, with a different protected
+set. See "The two paths protect different things" below: the distinction is not
+cosmetic, and configuring the teardown path with the deploy path's types would
+refuse every teardown.
+
 Usage:
   terraform show -json tfplan | python3 refuse_destructive_plan.py
   python3 refuse_destructive_plan.py plan.json
+
+The two paths protect different things
+--------------------------------------
+On the DEPLOY path the protected set is resource TYPES — a release has no reason
+to delete a log group, the database or a bucket, whatever their address.
+
+On the TEARDOWN path that set is useless: a destroy plan carries `["delete"]`
+for *every* address in state (reproduced on Terraform v1.17.2), so protecting
+those types there would refuse every teardown. What must survive a teardown is
+a small, named set of ADDRESSES — the deploy identity 330 removes from state
+first, which the destroy must never reach. `PROTECTED_RESOURCE_ADDRESSES` is
+how the teardown path is configured, and `scripts/ci/test_refuse_destructive_plan.py`
+pins both the wiring and the contents of that set.
 
 Environment:
   PROTECTED_RESOURCE_TYPES  comma-separated Terraform resource types that must
@@ -56,6 +74,45 @@ def main() -> int:
             plan = json.load(f)
     else:
         plan = json.load(sys.stdin)
+
+    # Fail closed on anything that is not a Terraform plan document.
+    #
+    # Without this the guard reports success on `{}`, on `[]`, on `null`, and
+    # on any JSON fragment: `plan.get("resource_changes")` is None, no change
+    # is examined, and the apply (or the destroy) proceeds unguarded. The
+    # shapes that produce one are ordinary, not exotic — a `terraform show`
+    # that failed inside a pipeline without `pipefail`, a truncated redirect, a
+    # plan file for a different working directory.
+    #
+    # Two markers are needed, and the obvious third one is wrong:
+    #
+    #   * `format_version` rules out `{}`, `[]`, a scalar and a JSON fragment.
+    #   * `planned_values` rules out a STATE document. `terraform show -json`
+    #     with no plan-file argument prints the state, whose top-level keys are
+    #     `format_version`, `terraform_version` and `values` — so
+    #     `format_version` alone lets a state document through, and a state
+    #     document has no `resource_changes`, so the guard would report a pass
+    #     having examined nothing. Dropping the filename is exactly the slip
+    #     this check is here to catch.
+    #   * `resource_changes` must NOT be used: `terraform show -json` omits it
+    #     entirely when the plan changes no resource, so requiring it would
+    #     refuse every no-op release. `planned_values` is present even then.
+    #
+    # All three behaviours checked on Terraform v1.17.2.
+    missing = [
+        key for key in ("format_version", "planned_values")
+        if not isinstance(plan, dict) or key not in plan
+    ]
+    if missing:
+        print(
+            f"::error::{label}: input is not a Terraform plan document "
+            f"(missing {', '.join('`' + key + '`' for key in missing)}). "
+            "Refusing rather than reporting a pass on a plan that was never "
+            "read — check that `terraform show -json` was given the plan file "
+            "(without it, it prints the state instead).",
+            file=sys.stderr,
+        )
+        return 1
 
     offending = []
     for change in plan.get("resource_changes") or []:

@@ -12,6 +12,80 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- **`330-teardown` destroyed the deploy identity it promised to keep, and ran
+  with no destructive-plan guard at all
+  ([#134](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/134)).**
+  `scripts/ci/refuse_destructive_plan.py` guarded only `210-deploy`'s two saved
+  plans; the teardown path ran `terraform destroy -auto-approve` on a plan
+  nobody ever saw. Underneath that, 330's "Keep the deploy identity out of the
+  destroy" step had drifted: it named three role-policy attachments
+  `modules/identity` does not declare (`deploy_readonly`,
+  `deploy_security_audit`, `deploy_billing_reader`) and omitted
+  `aws_iam_policy.deploy_iam` and its attachment — the IAM half of the deploy
+  grant, split out of `deploy_write`. The loop skips an address that is not in
+  state without a word, so the omission was silent and a real teardown would
+  have detached and deleted the policy the next deploy needs.
+  1. **The workload destroy is now planned, guarded and applied from the saved
+     plan** (`terraform plan -destroy -out=tfdestroy` → `terraform show -json`
+     → guard → `terraform apply tfdestroy`), the same shape `210-deploy` uses.
+     Applying the saved plan means what was checked is what runs.
+  2. **The teardown guard protects ADDRESSES, not the deploy path's TYPES.** A
+     destroy plan carries `delete` for every address in state, so reusing
+     `PROTECTED_RESOURCE_TYPES` there would refuse every teardown. The
+     protected set is the deploy identity, which must outlive a teardown.
+  3. **The survive-teardown set is pinned against the module in CI.**
+     `test_refuse_destructive_plan.py` now compares 330's state-removal list
+     and the guard's `PROTECTED_RESOURCE_ADDRESSES` against the resources
+     `modules/identity/main.tf` declares, in both directions, so neither kind
+     of drift can recur.
+  4. **The guard no longer passes on a document that is not a plan.** `{}`,
+     `[]`, a bare string or truncated `terraform show` output all used to
+     print success and let the apply proceed. The check keys off
+     `format_version`, not `resource_changes`: Terraform omits the latter
+     entirely when a plan changes no resource, so keying off it would have
+     refused every no-op release.
+  5. **No guard on the platform destroy, deliberately.** That root declares VPC
+     networking, flow logging and VPC endpoints and nothing that must outlive a
+     teardown, so its protected set would be empty; the reasoning is recorded
+     beside the step so it is not "fixed" later with a placeholder address.
+  6. **`tfdestroy` is gitignored** alongside `tfplan`, which the repository
+     already ignores because plan files carry variable values in plaintext.
+
+  Known limits, recorded rather than implied. The run-time guard is **not**
+  independent of the CI check — both are driven by the same six literal
+  address strings — so it is the CI check that carries most of the weight; the
+  guard earns its place on the paths where the state removal did not take
+  effect. A refusal also stops the run *after* the bucket-emptying and
+  deletion-protection steps, which cannot be undone, so recovery is a human
+  job; the steps are written out beside the guard. And
+  `hashicorp/setup-terraform` is still unpinned across this repository's four
+  uses, so every behavioural claim above — reproduced on v1.17.2 — is a claim
+  about whatever `latest` is on the day a teardown runs. Pinning it is a
+  separate change with its own deploy blast radius and is tracked on the board,
+  not slipped in here.
+- **A `removed` block's `destroy = false` was presented as protection it does
+  not give ([#133](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/133)).**
+  Reproduced on Terraform v1.17.2 against a hand-written state: the same
+  address plans as `["forget"]` under `terraform plan` and `["delete"]` under
+  `terraform plan -destroy`. HashiCorp's `removed` block reference is silent on
+  `plan -destroy` and never uses the word "forget", so this is observed, not
+  documented, behaviour. This repository has **six** `removed` blocks — three
+  addresses in each of the two workload roots, not the two the issue reported.
+  The `static_site` and `contributor_insights` blocks already carried the
+  caveat; the retired worker's log-group block did not, and its comment said
+  "the logs stay readable", which is false on the teardown path. It now states
+  the caveat, and `removed_block_findings` fails the build on any `removed`
+  block whose adjacent comment omits it. That check is a **keyword** match: it
+  proves the author mentioned the teardown path, not that what they wrote about
+  it is correct — a human still reads the comment.
+- **The secrets-on-a-command-line guard's safe-value exemption is now pinned to
+  its anchor ([#133](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/133)).**
+  `SAFE_VALUE_PREFIX` is matched with `.search()` on a single token, so the `^`
+  is the only thing stopping a value that merely *contains* a reference
+  (`"$V"file://x`) from being exempted. Asserted rather than assumed. Azure's
+  multi-value `_flag_value` handling is deliberately **not** ported: every AWS
+  credential flag in the list takes exactly one scalar, so it would buy
+  nothing — recorded in the module docstring with the reasoning.
 - **The dispatch dialog's rollback could not reach the rollback-target resolver
   ([#53](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/53)).**
   `scripts/ci/resolve_rollback_target.py` picks the newest approved, healthy,
