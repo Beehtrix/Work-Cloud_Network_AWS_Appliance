@@ -125,15 +125,18 @@ EXTERNAL_CMK_CONSUMERS = {
     # ("observability", "aws_cloudwatch_log_group", "contributor_insights") was
     # here until board AWS ARCH-08 follow-up (#118) removed the orphan group.
     ("observability", "aws_sns_topic", "alarms"),
-    # The six Secrets Manager secrets (board AWS ARCH-05). They take the key
-    # through var.kms_key_arn, so the same limit applies: this guard checks
-    # that each one asks for a CMK, not which key arrives.
+    # The seven Secrets Manager secret BLOCKS (board AWS ARCH-05). They take
+    # the key through var.kms_key_arn, so the same limit applies: this guard
+    # checks that each one asks for a CMK, not which key arrives.
+    # `origin_verify` is one block but two secrets — it is for_each over the
+    # two rotation slots (board AWS ARCH-13, #82). Blocks are what is counted.
     ("runtime", "aws_secretsmanager_secret", "database_url"),
     ("runtime", "aws_secretsmanager_secret", "nextauth_secret"),
     ("runtime", "aws_secretsmanager_secret", "entra_client_secret"),
     ("runtime", "aws_secretsmanager_secret", "credential_encryption_key"),
     ("runtime", "aws_secretsmanager_secret", "api_token"),
     ("runtime", "aws_secretsmanager_secret", "dockerhub"),
+    ("runtime", "aws_secretsmanager_secret", "origin_verify"),
 }
 
 # IAM policy documents in modules/identity that must grant KMS actions on the
@@ -944,7 +947,7 @@ class KmsKeyPolicyGuardTests(unittest.TestCase):
             with self.subTest(file=path.relative_to(ROOT).as_posix()):
                 self.assertEqual(cmk_required_problems(source), [])
         # A rename or a move would otherwise let this pass on an empty tree.
-        self.assertEqual(seen, 6, "expected six Secrets Manager secret blocks")
+        self.assertEqual(seen, 7, "expected seven Secrets Manager secret blocks")
 
     def test_the_key_policy_lets_iam_grant_on_the_key(self):
         declaring = [

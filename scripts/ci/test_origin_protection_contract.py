@@ -72,11 +72,17 @@ README_REQUIRED = (
     "CloudFront-only ALB ingress, and what it does and does not stop",
     "restrict_alb_ingress_to_cloudfront",
     "com.amazonaws.global.cloudfront.origin-facing",
-    # the residual exposure, in plain words
-    "This is a narrowing, not the complete control",
+    # the residual exposure, in plain words. The wording moved when AWS
+    # ARCH-13 (#82) landed: the prefix list is still only a narrowing, but
+    # what closes the gap is now the secret origin header rather than
+    # nothing, so the README says so and these phrases follow it.
+    "this is a narrowing, not the whole control",
     "ranges of *every* CloudFront distribution worldwide",
-    "still reaches the app with no WAF in front of it",
+    "with no WAF in front of them",
     "secret origin header",
+    # the two controls are a pair; a README that drops this reads as though
+    # either one alone were sufficient.
+    "neither is sufficient alone",
     # the escape hatch that removes the narrowing entirely
     "ALLOW_DIRECT_ALB_INGRESS",
 )
@@ -182,11 +188,18 @@ def wiring_findings(workflow_text, guards):
 
 
 def readme_findings(readme_text):
+    # Whitespace is collapsed on both sides before matching. The README is
+    # hard-wrapped, so a required phrase can straddle a line break: the
+    # ARCH-13 rewrite split "with no WAF in front of them" across two lines
+    # and the literal-substring form of this check then reported a phrase
+    # missing that was plainly there. Collapsing makes the guard pin the
+    # sentence rather than the column it happens to wrap at.
+    haystack = " ".join(readme_text.split())
     return [
         f"README.md no longer contains {phrase!r}; without it the origin "
         "restriction reads as a complete control instead of a narrowing."
         for phrase in README_REQUIRED
-        if phrase not in readme_text
+        if " ".join(phrase.split()) not in haystack
     ]
 
 
@@ -363,11 +376,19 @@ class GuardCatchesTheDefectTests(unittest.TestCase):
         text = "\n".join(
             phrase
             for phrase in README_REQUIRED
-            if phrase != "This is a narrowing, not the complete control"
+            if phrase != "this is a narrowing, not the whole control"
         )
         findings = readme_findings(text)
         self.assertEqual(len(findings), 1, findings)
         self.assertIn("narrowing", findings[0])
+
+    def test_a_required_phrase_split_across_a_line_break_still_counts(self):
+        # Guards the collapse in readme_findings: without it, hard-wrapping
+        # the README silently drops a pin.
+        wrapped = "\n".join(
+            phrase.replace(" ", "\n  ", 1) for phrase in README_REQUIRED
+        )
+        self.assertEqual(readme_findings(wrapped), [])
 
     def test_a_readme_with_every_phrase_passes(self):
         self.assertEqual(readme_findings("\n".join(README_REQUIRED)), [])

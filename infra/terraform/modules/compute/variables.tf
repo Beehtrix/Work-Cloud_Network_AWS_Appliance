@@ -61,6 +61,59 @@ variable "alb_certificate_arn" {
   default     = null
 }
 
+# ─── Origin verification (AWS ARCH-13) ────────────────────────────────────────
+# No defaults. The header name and the accepted values are resolved by the
+# workload root — the name from a root variable, the values from the runtime
+# module's generated secrets — so neither is ever written at a call site, and
+# omitting either fails the plan instead of quietly deploying an ALB that
+# forwards on a header nobody sends.
+variable "origin_verify_header_name" {
+  description = "Request header CloudFront stamps on every origin request, and the only header the HTTPS listener will forward on."
+  type        = string
+
+  validation {
+    # 40 characters is the ELBv2 HttpHeaderName maximum.
+    condition     = can(regex("^[A-Za-z0-9][A-Za-z0-9-]{2,39}$", var.origin_verify_header_name))
+    error_message = "origin_verify_header_name must be 3-40 characters of letters, digits and hyphens."
+  }
+
+  validation {
+    # Names CloudFront refuses as an origin custom header, plus Host, which ELB
+    # refuses in an http-header condition. Rejecting them here fails the PLAN;
+    # otherwise the deploy dies at CreateDistribution or CreateRule, partway
+    # through an apply.
+    condition = !contains(
+      [
+        "host", "cookie", "range", "pragma", "via", "trailer", "upgrade",
+        "connection", "expect", "proxy-authorization", "te", "warning",
+        "x-real-ip", "x-forwarded-for", "accept-encoding",
+      ],
+      lower(var.origin_verify_header_name)
+    ) && !can(regex("^(?i)(x-amz-|x-edge-)", var.origin_verify_header_name))
+    error_message = "origin_verify_header_name must not be a header CloudFront refuses to add to an origin request (Host, Cookie, Range, Pragma, Via, Trailer, Upgrade, Connection, Expect, Proxy-Authorization, TE, Warning, X-Real-IP, X-Forwarded-For, Accept-Encoding, or anything beginning X-Amz- or X-Edge-)."
+  }
+}
+
+variable "origin_verify_accepted_values" {
+  description = "Every origin-verify secret the listener rule accepts (both rotation slots). Sensitive."
+  type        = list(string)
+  sensitive   = true
+  nullable    = false
+
+  validation {
+    # Three, not five: AWS allows up to three match evaluations per CONDITION
+    # and up to five per RULE. The rule here has one condition, so three is the
+    # ceiling. Two slots is what the rotation design uses.
+    condition     = length(var.origin_verify_accepted_values) >= 1 && length(var.origin_verify_accepted_values) <= 3
+    error_message = "origin_verify_accepted_values must hold between 1 and 3 values — an ALB http-header condition accepts at most three match evaluations, and an empty list would forward on nothing."
+  }
+
+  validation {
+    condition     = alltrue([for value in var.origin_verify_accepted_values : length(value) >= 32 && length(value) <= 128 && !strcontains(value, "*") && !strcontains(value, "?")])
+    error_message = "every origin-verify value must be 32-128 characters and contain no ALB wildcard character (* or ?), which would widen what the rule accepts."
+  }
+}
+
 # ─── Container images ─────────────────────────────────────────────────────────
 # Pinned references supplied by the workload root (from 210 · Deploy). No
 # default: a floating placeholder would plan cleanly and pull the wrong image.

@@ -75,6 +75,8 @@ jobs:
         run: python3 scripts/ci/test_prereq_role_checks.py
       - name: ALB ingress restriction regression tests (ARCH-01)
         run: python3 scripts/ci/test_alb_ingress_restricted.py
+      - name: Secret origin header guard (ARCH-13)
+        run: python3 scripts/ci/test_secret_origin_header.py
       - name: Database tier network and VPC endpoint set guard (ARCH-07, ARCH-09)
         run: python3 scripts/ci/test_database_tier_network.py
       - name: KMS key policy and Secrets Manager CMK guard (ARCH-02, ARCH-05)

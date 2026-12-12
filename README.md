@@ -148,17 +148,68 @@ or files.
   443 from the AWS-managed prefix list `com.amazonaws.global.cloudfront.origin-facing` and opens no
   other port. The ALB then answers **only from CloudFront edge servers (any distribution)**, so its
   own DNS name is no longer reachable from an arbitrary client.
-  This is a narrowing, not the complete control. The managed prefix list covers the origin-facing
-  ranges of *every* CloudFront distribution worldwide, and the WAF web ACL here is `CLOUDFRONT`-scoped
-  and attached to this deployment's distribution only — so someone who creates their own distribution
-  pointing at this ALB's DNS name still reaches the app with no WAF in front of it. Closing that
-  additionally requires a secret origin header enforced at the ALB. It is **tracked separately and
-  not implemented here**, because it collides with AWS ARCH-03
-  ([#72](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/72)), which
-  rewrites the CloudFront origin configuration.
+  On its own this is a narrowing, not the whole control. The managed prefix list covers the
+  origin-facing ranges of *every* CloudFront distribution worldwide, and the WAF web ACL here is
+  `CLOUDFRONT`-scoped and attached to this deployment's distribution only — so someone who creates
+  their own distribution pointing at this ALB's DNS name arrives from inside the prefix list, with
+  no WAF in front of them. **The secret origin header below closes that** (AWS ARCH-13); the two
+  controls are a pair, and neither is sufficient alone.
   Expect a direct `curl` of the ALB's own DNS name to **time out** under the default. That is the
   restriction working, not a fault: the security group drops the connection, so the client sees a
   hang rather than a refusal or an HTTP error. Verify the application through the CloudFront domain.
+- The secret origin header, which is what actually closes the bypass (AWS ARCH-13). CloudFront
+  stamps a generated secret onto every request it sends to the ALB (`custom_header` on the custom
+  origin). The ALB's HTTPS listener **defaults to a fixed `403`**, and the only rule that reaches
+  the web target group conditions on that header. A request from any other source — including from
+  another CloudFront distribution inside the prefix list — is refused at the listener before it
+  reaches a target. There is deliberately **no switch that turns this off**: a toggle is how the
+  control would come back off by accident, and `scripts/ci/test_secret_origin_header.py` fails the
+  build if one appears, if the header disappears from the origin, if the listener default forwards
+  again, or if any origin-verify value becomes a literal anywhere in the repository.
+  The secret is **never typed, committed, passed as a workflow input or put on a command line**.
+  Two values are generated in-infrastructure (`random_password` in the runtime module, slots `a`
+  and `b`) and written to Secrets Manager as `<name-prefix>/alb-origin-verify-a` and `-b`, encrypted
+  with the platform customer-managed KMS key like every other secret here (AWS ARCH-05).
+  Know where the value *is* readable, because it is more places than the two above and this is
+  inherent to the AWS pattern rather than a defect in it:
+  Terraform **state** (as for every generated secret), **Secrets Manager**,
+  `elasticloadbalancing:DescribeRules` (both slots, in cleartext),
+  `cloudfront:GetDistributionConfig` (the active slot, in cleartext), and the **request itself** —
+  an ALB cannot strip a header, so the web tasks receive it and any request-logging middleware in
+  the core's image could write it to CloudWatch. `DescribeRules` and `GetDistributionConfig` are
+  in `ReadOnlyAccess`, `SecurityAudit` and most CSPM roles, so this control's strength is bounded
+  by read-only IAM hygiene in the deployment account. It is a second layer behind the prefix list,
+  not a secret of the same class as a signing key.
+  Operator-visible inputs, all with safe defaults, so an ordinary deploy sets none of them:
+  `alb_origin_verify_header_name` (default `x-cna-origin-verify`),
+  `alb_origin_verify_active_slot` (default `a`) and `alb_origin_verify_rotation_ids`
+  (default `{ a = "1", b = "1" }`). To reproduce an origin request by hand, read the active slot's
+  secret from Secrets Manager with your own credentials and send it as that header; the workload
+  root outputs the header name, the active slot and the two secret **names**, never the values.
+- Rotating the origin-verify secret, with no outage window. The ALB accepts **both** slots at all
+  times and CloudFront sends one, so the new value is already accepted before anything starts
+  sending it and no apply ordering between the listener rule and the distribution can drop a
+  request. Three steps, each an ordinary `210` release:
+  1. Change the **idle** slot's entry in `alb_origin_verify_rotation_ids` (if `a` is active, change
+     `b`). Apply. The idle value is regenerated; nothing sends it yet, so nothing changes for
+     traffic.
+  2. Flip `alb_origin_verify_active_slot` to that slot. Apply. CloudFront begins sending the new
+     value, which the ALB already accepts. A distribution update takes a few minutes to propagate
+     across edge locations; during that window some edges send the old value and some the new, and
+     both are accepted — that is the point of the two slots.
+  3. **Once the distribution has finished propagating** — `aws cloudfront get-distribution
+     --id <id> --query 'Distribution.Status'` reads `Deployed`, not `InProgress` — change the
+     now-idle (old) slot's rotation id and apply, to retire the old value. Retiring it while an
+     edge is still serving the old value 403s that edge's traffic. Skipping step 3 leaves the
+     previous secret valid: not urgent, but not optional either.
+  Steps 1 and 2 can be combined in one apply. The `security` module declares
+  `depends_on = [module.compute]` in both workload roots precisely so that is safe: the listener
+  rule is always modified before the distribution, so the ALB has been told about the new value
+  before CloudFront is told to send it. Without that edge the two are siblings in the graph and
+  the ordering would be luck.
+  **Never bump the *active* slot's rotation id.** That regenerates the value CloudFront is
+  currently sending, and no ordering helps: every edge still on the old value is refused until it
+  picks up the new one. Rotate the idle slot and flip — that is what the two slots are for.
 - Deploy-role IAM for the prefix list. `data "aws_ec2_managed_prefix_list"` resolves at **plan**
   time, so the deploy role needs **both** `ec2:DescribeManagedPrefixLists` and
   `ec2:GetManagedPrefixListEntries` in the deployment account and Region. Missing either fails the
@@ -182,6 +233,10 @@ or files.
   unset, empty, or any other value means restricted. That setting restores the open 80 and 443 rules
   from `0.0.0.0/0` and removes the narrowing entirely — the WAF web ACL then covers no path to the
   app. Unset it and re-run the deploy to restore the restriction.
+  It does **not** disable the origin-verify header: the ALB still answers `403` to anything that
+  does not carry it, whatever address the request came from. A debugging session that needs the
+  origin directly must read the active slot's secret from Secrets Manager and send the header.
+  That is deliberate — the two controls are independent, and only one of them has an escape hatch.
 
 For each target environment, verify the AWS profile/account yourself and preview the initializer
 with explicit targets:

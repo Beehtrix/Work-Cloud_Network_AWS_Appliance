@@ -195,6 +195,10 @@ module "runtime" {
   credential_encryption_key = var.credential_encryption_key
   dockerhub_username        = var.dockerhub_username
   dockerhub_token           = var.dockerhub_token
+
+  # AWS ARCH-13: both origin-verify slots are generated here. Only the rotation
+  # ids travel in; the values never do.
+  origin_verify_slot_rotation_ids = var.alb_origin_verify_rotation_ids
   # Encrypt the secrets with the stack's own key instead of the AWS-managed
   # aws/secretsmanager key (board AWS ARCH-05). Both ECS roles already hold
   # kms:Decrypt on this key, and the key policy's account-root statement is
@@ -221,6 +225,12 @@ module "compute" {
 
   alb_certificate_arn = var.alb_certificate_arn
   enable_autoscaling  = true
+
+  # AWS ARCH-13: the HTTPS listener's default action is a 403 and the only rule
+  # that reaches the web target group conditions on this header. Both slots are
+  # accepted so a rotation never has to be ordered against the distribution.
+  origin_verify_header_name     = var.alb_origin_verify_header_name
+  origin_verify_accepted_values = module.runtime.origin_verify_accepted_values
 
   # X-Ray tracing (mirrors Azure Application Insights)
   enable_xray         = var.enable_xray
@@ -314,4 +324,20 @@ module "security" {
   enable_edge_logging    = var.enable_edge_logging
   log_bucket_domain_name = module.storage.logs_bucket_domain_name
   log_retention_days     = var.log_retention_days
+
+  # AWS ARCH-13: the distribution sends the ACTIVE slot; the ALB accepts both,
+  # so this is the only thing a rotation moves.
+  origin_verify_header_name = var.alb_origin_verify_header_name
+  origin_verify_value       = module.runtime.origin_verify_secret_values[var.alb_origin_verify_active_slot]
+
+  # AWS ARCH-13. The distribution only needs the ALB's DNS name, so without
+  # this the edge and the listener rule are siblings in the graph and Terraform
+  # may update the distribution first. The two-slot design means the ALB
+  # already accepts both values, so that ordering is harmless for a slot FLIP —
+  # but it is not harmless if the two rotation steps are combined, or if the
+  # ACTIVE slot's value is regenerated: CloudFront would start sending a value
+  # the listener rule has not been told about yet. Making the whole compute
+  # module a predecessor turns "probably fine because ModifyRule is fast"
+  # into an invariant Terraform enforces.
+  depends_on = [module.compute]
 }
