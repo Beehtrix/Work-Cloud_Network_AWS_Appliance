@@ -253,13 +253,24 @@ EXTERNAL_WORKFLOW_NUMBERS = frozenset({"200"})
 #:   it signs in one and re-verifies the published digests in the other. This
 #:   appliance's own CLAUDE.md names both in the cosign pin inventory of
 #:   contract item 5.
+#: - 370-registry-cleanup: the core's, and named here only as a cautionary
+#:   precedent -- thirteen runs, zero successes, seven reporting green while
+#:   skipped. AWS #159 cites it in `sibling_shared_files.py` and its guard as
+#:   the reason no scheduled cross-repository check was added. Allowing the
+#:   slug rather than the number 370 keeps a real dangling `370-something`
+#:   here detectable.
 #: - 999-build-images: the reserved "this must never resolve" number that the
 #:   negative fixtures feed to the signing-identity guards, expecting rejection.
 #:   Allowing the slug rather than the number 999 keeps the hole exactly the
 #:   size of the fixture. test_no_workflow_uses_a_reserved_fixture_number keeps
 #:   the number unreal.
 EXTERNAL_WORKFLOW_SLUGS = frozenset(
-    {"200-build-images", "390-scan-images", "999-build-images"}
+    {
+        "200-build-images",
+        "370-registry-cleanup",
+        "390-scan-images",
+        "999-build-images",
+    }
 )
 
 #: Reserved for negative fixtures; no workflow here may ever take one.
@@ -2426,6 +2437,29 @@ class RollbackDecisionPathTests(_ShellStepTestCase):
                 apply_env[f"EFFECTIVE_{role.upper()}_IMAGE"],
                 f"${{{{ needs.plan.outputs.{role}_image }}}}",
             )
+
+    def test_the_shared_resolver_still_carries_its_byte_identity_marker(self):
+        # The Azure appliance has guarded this since AZURE #96 and this
+        # repository did not, so the marker could be deleted from this copy
+        # with every check green (AWS #159). Kept deliberately close to the
+        # sibling's wording so the two are comparable at a glance.
+        #
+        # NOT a parity check, and it must not be read as one: nothing in this
+        # repository can see the Azure appliance's copy, so this would pass
+        # against a resolver whose logic had fully diverged. All it asserts is
+        # that the marker telling the next editor the file is shared survives,
+        # plus the property AWS #136 added: the running release is excluded.
+        #
+        # The digest half of the problem -- the marker surviving while the
+        # bytes change -- is `scripts/ci/test_sibling_shared_files.py`, which
+        # records what this file and ten others must hash to.
+        source = (ROOT / "scripts" / "ci" / "resolve_rollback_target.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("keep byte-identical across both", source)
+        self.assertIn("latest.json", source)
+
+
 # ---------------------------------------------------------------------------
 # 320-publish-portal hardening (board AWS ARCH-19 and ARCH-25).
 #
